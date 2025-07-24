@@ -138,3 +138,6 @@ screen.yaml
 *.pt
 *.ini
 notebooks/*
+
+# Ignore CSV files in IMU_data directory
+IMU_data/*.csv
