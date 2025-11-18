@@ -139,6 +139,43 @@ bash ./scripts/eval_euroc.sh --no-calib
 bash ./scripts/eval_eth3d.sh 
 ```
 
+## IMU Integration
+
+This codebase includes IMU integration capabilities for visual-inertial SLAM. The IMU integration system:
+
+- **Processes IMU data**: Parsing, calibration, synchronization, and preintegration
+- **Generates pose priors**: Converts IMU measurements to pose estimates
+- **Integrates with SLAM**: Injects pose priors into the tracking module
+- **Supports feedback loop**: Updates IMU state from SLAM estimates
+
+### Quick Start with IMU
+
+```bash
+python main.py \
+    --dataset <path/to/dataset> \
+    --config config/base.yaml \
+    --imu-file <path/to/imu_data.csv> \
+    --imu-calib <path/to/imu_calibration.npy> \
+    --imu-extrinsics <path/to/extrinsics.npz>
+```
+
+### Documentation
+
+- **Integration Guide**: See `INTEGRATION_GUIDE.md` for detailed usage instructions
+- **IMU Fusion Module**: See `imu_fusion/README.md` for IMU data processing
+- **Stage 3 Summary**: See `STAGE3_SUMMARY.md` for implementation details
+
+### Evaluation
+
+Use the evaluation script to compare VO vs VIO performance:
+
+```bash
+python evaluate_trajectories.py \
+    --gt <path/to/ground_truth.txt> \
+    --vo <path/to/vo_trajectory.txt> \
+    --vio <path/to/vio_trajectory.txt>
+```
+
 ## Reproducibility
 There might be minor differences between the released version and the results in the paper after developing this multi-processing version. 
 We run all our experiments on an RTX 4090, and the performance may differ when running with a different GPU.

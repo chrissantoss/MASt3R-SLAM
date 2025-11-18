@@ -21,6 +21,8 @@ from .imu_parser import (
 # IMU-camera extrinsic calibration
 from .extrinsics import IMUCameraExtrinsics
 
+from .calibration_pipeline import CalibrationPipeline
+
 # IMU calibration
 from .calibration import (
     optimize_imu_parameters,
@@ -29,7 +31,7 @@ from .calibration import (
     load_calibration,
     estimate_gravity_from_static_period,
     dataframe_to_tensors
-)
+    )
 
 # IMU-camera synchronization
 from .synchronization import (

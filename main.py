@@ -22,6 +22,8 @@ from mast3r_slam.mast3r_utils import (
 from mast3r_slam.multiprocess_utils import new_queue, try_get_msg
 from mast3r_slam.tracker import FrameTracker
 from mast3r_slam.visualization import WindowMsg, run_visualization
+from mast3r_slam.pose_prior_interface import PosePriorInterface
+from mast3r_slam.imu_slam_integration import IMUSLAMIntegrator
 import torch.multiprocessing as mp
 
 
@@ -156,6 +158,9 @@ if __name__ == "__main__":
     parser.add_argument("--save-as", default="default")
     parser.add_argument("--no-viz", action="store_true")
     parser.add_argument("--calib", default="")
+    parser.add_argument("--imu-file", default="", help="Path to IMU data file (CSV format)")
+    parser.add_argument("--imu-calib", default="", help="Path to IMU calibration file (.npy)")
+    parser.add_argument("--imu-extrinsics", default="", help="Path to IMU-camera extrinsics file (.npz)")
 
     args = parser.parse_args()
 
@@ -220,6 +225,27 @@ if __name__ == "__main__":
             recon_file.unlink()
 
     tracker = FrameTracker(model, keyframes, device)
+    
+    # Initialize pose prior interface for IMU integration
+    pose_prior_interface = PosePriorInterface(device=device)
+    use_pose_priors = config.get("use_pose_priors", False)
+    
+    # Initialize IMU-SLAM integrator if IMU file is provided
+    imu_integrator = None
+    if args.imu_file:
+        imu_integrator = IMUSLAMIntegrator(
+            device=device,
+            imu_file=args.imu_file,
+            calibration_file=args.imu_calib if args.imu_calib else None,
+            extrinsics_file=args.imu_extrinsics if args.imu_extrinsics else None
+        )
+        if imu_integrator.imu_df is not None:
+            use_pose_priors = True
+            print(f"IMU integration enabled with {len(imu_integrator.imu_df)} measurements")
+        else:
+            print("Warning: IMU file provided but could not be loaded")
+            imu_integrator = None
+    
     last_msg = WindowMsg()
 
     backend = mp.Process(target=run_backend, args=(config, model, states, keyframes, K))
@@ -229,6 +255,16 @@ if __name__ == "__main__":
     fps_timer = time.time()
 
     frames = []
+    
+    # Collect frame timestamps for IMU synchronization
+    frame_timestamps_list = []
+    if imu_integrator is not None:
+        # Pre-collect all timestamps for synchronization
+        for idx in range(len(dataset)):
+            ts, _ = dataset[idx]
+            frame_timestamps_list.append(ts)
+        imu_integrator.set_frame_timestamps(frame_timestamps_list)
+        print(f"Set {len(frame_timestamps_list)} frame timestamps for IMU synchronization")
 
     while True:
         mode = states.get_mode()
@@ -270,14 +306,38 @@ if __name__ == "__main__":
             states.queue_global_optimization(len(keyframes) - 1)
             states.set_mode(Mode.TRACKING)
             states.set_frame(frame)
+            
+            # Initialize IMU integrator with initial pose
+            if imu_integrator is not None:
+                initial_pose = lietorch.Sim3.Identity(1, device=device)
+                imu_integrator.initialize_pose(initial_pose, timestamp)
+            
             i += 1
             continue
 
         if mode == Mode.TRACKING:
-            add_new_kf, match_info, try_reloc = tracker.track(frame)
+            # Generate pose prior from IMU if integrator is available
+            if imu_integrator is not None:
+                imu_integrator.generate_pose_prior_for_frame(
+                    i, timestamp, pose_prior_interface
+                )
+            
+            # Get pose prior for current frame if available
+            pose_prior = None
+            if use_pose_priors:
+                pose_prior = pose_prior_interface.get_pose_prior(timestamp)
+                if pose_prior is not None:
+                    print(f"Using pose prior for frame {i} at timestamp {timestamp}")
+            
+            add_new_kf, match_info, try_reloc = tracker.track(frame, pose_prior)
             if try_reloc:
                 states.set_mode(Mode.RELOC)
             states.set_frame(frame)
+            
+            # Update IMU integrator with SLAM pose estimate (feedback loop)
+            if imu_integrator is not None and add_new_kf:
+                current_pose = frame.T_WC
+                imu_integrator.update_pose_from_slam(current_pose, timestamp)
 
         elif mode == Mode.RELOC:
             X, C = mast3r_inference_mono(model, frame)
