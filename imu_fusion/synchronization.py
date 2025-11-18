@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 import logging
 from typing import Dict, List, Tuple, Optional, Any, Union
+import matplotlib.pyplot as plt
+from scipy import signal
 
 logger = logging.getLogger(__name__)
 
@@ -223,23 +225,201 @@ def apply_time_offset(imu_df: pd.DataFrame, offset: float) -> pd.DataFrame:
 
 def estimate_time_offset(imu_df: pd.DataFrame, 
                        frame_timestamps: np.ndarray,
-                       method: str = 'correlation') -> float:
+                       motion_data: Optional[np.ndarray] = None,
+                       method: str = 'correlation',
+                       max_offset: float = 1.0,
+                       visualize: bool = False) -> float:
     """
     Estimate the time offset between IMU and camera timestamps.
+    
+    This function uses correlation between motion signals to estimate the time offset
+    between IMU and camera data. It works by finding the time shift that maximizes
+    the correlation between the IMU signal and the camera motion signal.
     
     Args:
         imu_df: DataFrame with IMU data
         frame_timestamps: Array of camera frame timestamps
+        motion_data: Optional array of camera motion estimates (e.g., from visual odometry)
+                    Shape should be (n_frames, n_dims) where n_dims is the motion dimensionality
         method: Method to use for estimation ('correlation' or 'optimization')
+        max_offset: Maximum time offset to consider (in seconds)
+        visualize: Whether to visualize the correlation results
     
     Returns:
         Estimated time offset (positive means IMU is ahead of camera)
     """
-    # This is a placeholder for a more sophisticated time offset estimation
-    # In a real implementation, this would use correlation of motion signals
-    # or optimization to find the best time offset
+    # Extract IMU data
+    imu_timestamps = imu_df['timestamp'].values
     
-    logger.warning("Time offset estimation is not fully implemented")
-    logger.info("Assuming time synchronization is accurate (offset = 0)")
+    # If no motion data is provided, we can't use correlation
+    if motion_data is None:
+        logger.warning("No camera motion data provided, using simple heuristic")
+        
+        # Simple heuristic: use the difference between first timestamps
+        # This assumes the sequences start at the same time
+        offset = imu_timestamps[0] - frame_timestamps[0]
+        
+        logger.info(f"Estimated time offset using first timestamps: {offset:.6f}s")
+        return offset
     
-    return 0.0 
+    if method == 'correlation':
+        # Resample IMU data to a regular grid for correlation
+        # Use gyroscope data as it's more responsive to motion
+        gyro_mag = np.sqrt(
+            imu_df['gyro_x'].values**2 + 
+            imu_df['gyro_y'].values**2 + 
+            imu_df['gyro_z'].values**2
+        )
+        
+        # Compute motion magnitude from camera motion data
+        if motion_data.shape[1] >= 3:  # If we have rotation data
+            cam_motion_mag = np.sqrt(np.sum(motion_data[:, :3]**2, axis=1))
+        else:
+            cam_motion_mag = np.sqrt(np.sum(motion_data**2, axis=1))
+        
+        # Resample both signals to a common time grid
+        # Use the higher of the two sampling rates
+        imu_dt = np.median(np.diff(imu_timestamps))
+        cam_dt = np.median(np.diff(frame_timestamps))
+        dt = min(imu_dt, cam_dt) / 2  # Use half the minimum for better resolution
+        
+        # Create common time grid
+        t_min = min(imu_timestamps[0], frame_timestamps[0])
+        t_max = max(imu_timestamps[-1], frame_timestamps[-1])
+        common_times = np.arange(t_min, t_max, dt)
+        
+        # Resample IMU signal
+        imu_interp = np.interp(common_times, imu_timestamps, gyro_mag)
+        
+        # Resample camera signal
+        cam_interp = np.interp(common_times, frame_timestamps, cam_motion_mag)
+        
+        # Normalize signals
+        imu_interp = (imu_interp - np.mean(imu_interp)) / np.std(imu_interp)
+        cam_interp = (cam_interp - np.mean(cam_interp)) / np.std(cam_interp)
+        
+        # Compute cross-correlation
+        max_offset_samples = int(max_offset / dt)
+        correlation = signal.correlate(imu_interp, cam_interp, mode='same')
+        lags = signal.correlation_lags(len(imu_interp), len(cam_interp), mode='same')
+        lags = lags * dt  # Convert to seconds
+        
+        # Find the lag with maximum correlation
+        # Only consider lags within the max_offset range
+        valid_indices = np.where(np.abs(lags) <= max_offset)[0]
+        valid_correlation = correlation[valid_indices]
+        valid_lags = lags[valid_indices]
+        
+        if len(valid_correlation) == 0:
+            logger.warning(f"No valid correlation found within max_offset={max_offset}s")
+            return 0.0
+        
+        max_idx = np.argmax(valid_correlation)
+        offset = valid_lags[max_idx]
+        
+        # Visualize if requested
+        if visualize:
+            plt.figure(figsize=(12, 8))
+            
+            # Plot signals
+            plt.subplot(211)
+            plt.plot(common_times, imu_interp, label='IMU Signal')
+            plt.plot(common_times, cam_interp, label='Camera Signal')
+            plt.xlabel('Time (s)')
+            plt.ylabel('Normalized Signal')
+            plt.legend()
+            plt.title('IMU and Camera Motion Signals')
+            
+            # Plot correlation
+            plt.subplot(212)
+            plt.plot(valid_lags, valid_correlation)
+            plt.axvline(x=offset, color='r', linestyle='--', 
+                      label=f'Estimated Offset: {offset:.6f}s')
+            plt.xlabel('Lag (s)')
+            plt.ylabel('Correlation')
+            plt.legend()
+            plt.title('Cross-Correlation')
+            
+            plt.tight_layout()
+            plt.savefig('time_offset_correlation.png')
+            logger.info("Saved correlation visualization to time_offset_correlation.png")
+        
+        logger.info(f"Estimated time offset using correlation: {offset:.6f}s")
+        return offset
+        
+    elif method == 'optimization':
+        logger.warning("Optimization method not fully implemented, using correlation instead")
+        return estimate_time_offset(imu_df, frame_timestamps, motion_data, 
+                                  method='correlation', max_offset=max_offset)
+    else:
+        logger.error(f"Unknown method: {method}")
+        return 0.0
+
+def verify_synchronization(imu_df: pd.DataFrame, 
+                         frame_timestamps: np.ndarray,
+                         motion_data: Optional[np.ndarray] = None,
+                         time_offset: float = 0.0) -> Dict[str, Any]:
+    """
+    Verify the synchronization between IMU and camera data.
+    
+    Args:
+        imu_df: DataFrame with IMU data
+        frame_timestamps: Array of camera frame timestamps
+        motion_data: Optional array of camera motion estimates
+        time_offset: Time offset to apply to IMU timestamps
+    
+    Returns:
+        Dictionary with synchronization quality metrics
+    """
+    # Apply time offset to IMU data
+    corrected_imu_df = apply_time_offset(imu_df, time_offset)
+    
+    # Check timestamp coverage
+    imu_start = corrected_imu_df['timestamp'].min()
+    imu_end = corrected_imu_df['timestamp'].max()
+    cam_start = frame_timestamps.min()
+    cam_end = frame_timestamps.max()
+    
+    # Calculate coverage metrics
+    start_diff = abs(imu_start - cam_start)
+    end_diff = abs(imu_end - cam_end)
+    
+    # Check if IMU data covers the entire camera sequence
+    full_coverage = (imu_start <= cam_start) and (imu_end >= cam_end)
+    
+    # Calculate IMU sampling rate
+    imu_dt = np.median(np.diff(corrected_imu_df['timestamp'].values))
+    imu_rate = 1.0 / imu_dt if imu_dt > 0 else 0
+    
+    # Calculate camera frame rate
+    cam_dt = np.median(np.diff(frame_timestamps))
+    cam_rate = 1.0 / cam_dt if cam_dt > 0 else 0
+    
+    # Calculate synchronization quality metrics
+    sync_quality = {
+        'time_offset': time_offset,
+        'imu_start': imu_start,
+        'imu_end': imu_end,
+        'cam_start': cam_start,
+        'cam_end': cam_end,
+        'start_diff': start_diff,
+        'end_diff': end_diff,
+        'full_coverage': full_coverage,
+        'imu_rate': imu_rate,
+        'cam_rate': cam_rate,
+        'imu_samples': len(corrected_imu_df),
+        'cam_frames': len(frame_timestamps)
+    }
+    
+    # Log synchronization quality
+    logger.info(f"Synchronization verification results:")
+    logger.info(f"  Time offset: {time_offset:.6f}s")
+    logger.info(f"  IMU time range: {imu_start:.3f}s - {imu_end:.3f}s ({imu_end-imu_start:.3f}s)")
+    logger.info(f"  Camera time range: {cam_start:.3f}s - {cam_end:.3f}s ({cam_end-cam_start:.3f}s)")
+    logger.info(f"  Start difference: {start_diff:.6f}s")
+    logger.info(f"  End difference: {end_diff:.6f}s")
+    logger.info(f"  Full coverage: {full_coverage}")
+    logger.info(f"  IMU rate: {imu_rate:.1f} Hz")
+    logger.info(f"  Camera rate: {cam_rate:.1f} Hz")
+    
+    return sync_quality 

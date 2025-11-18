@@ -56,3 +56,10 @@ retrieval:
 reloc:
   min_match_frac: 0.3
   strict: True
+
+# Pose prior configuration for IMU integration
+use_pose_priors: False
+pose_priors:
+  default_imu_weight: 0.3
+  max_prior_age: 0.1
+  default_uncertainty: 0.1

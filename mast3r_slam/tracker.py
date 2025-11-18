@@ -10,6 +10,8 @@ from mast3r_slam.geometry import (
 from mast3r_slam.nonlinear_optimizer import check_convergence, huber
 from mast3r_slam.config import config
 from mast3r_slam.mast3r_utils import mast3r_match_asymmetric
+from mast3r_slam.pose_prior_interface import PosePriorInterface, PosePrior
+from typing import Optional
 
 
 class FrameTracker:
@@ -18,14 +20,46 @@ class FrameTracker:
         self.model = model
         self.keyframes = frames
         self.device = device
+        
+        # Initialize pose prior interface for IMU integration
+        self.pose_prior_interface = PosePriorInterface(device=device)
+        self.use_pose_priors = config.get("use_pose_priors", False)
 
         self.reset_idx_f2k()
 
     # Initialize with identity indexing of size (1,n)
     def reset_idx_f2k(self):
         self.idx_f2k = None
+    
+    def add_pose_prior(self, pose: torch.Tensor, timestamp: float, 
+                      uncertainty: Optional[torch.Tensor] = None,
+                      weight: Optional[float] = None) -> None:
+        """
+        Add a pose prior to the tracker.
+        
+        Args:
+            pose: SE(3) pose as lietorch.Sim3 tensor
+            timestamp: Timestamp of the pose prior
+            uncertainty: 6x6 uncertainty matrix (optional)
+            weight: Weight for integration (optional)
+        """
+        self.pose_prior_interface.add_imu_pose_prior(
+            pose, timestamp, uncertainty, weight
+        )
+    
+    def get_pose_prior(self, timestamp: float) -> Optional[PosePrior]:
+        """
+        Get pose prior for a given timestamp.
+        
+        Args:
+            timestamp: Target timestamp
+            
+        Returns:
+            PosePrior if available, None otherwise
+        """
+        return self.pose_prior_interface.get_pose_prior(timestamp)
 
-    def track(self, frame: Frame):
+    def track(self, frame: Frame, pose_prior: Optional[PosePrior] = None):
         keyframe = self.keyframes.last_keyframe()
 
         idx_f2k, valid_match_k, Xff, Cff, Qff, Xkf, Ckf, Qkf = mast3r_match_asymmetric(
@@ -93,6 +127,14 @@ class FrameTracker:
             return False, [], True
 
         frame.T_WC = T_WCf
+
+        # Integrate pose prior if available and enabled
+        if self.use_pose_priors and pose_prior is not None:
+            integrated_pose = self.pose_prior_interface.integrate_pose_prior(
+                frame.T_WC, pose_prior
+            )
+            frame.T_WC = integrated_pose
+            print(f"Integrated pose prior for frame {frame.frame_id}")
 
         # Use pose to transform points to update keyframe
         Xkk = T_CkCf.act(Xkf)
